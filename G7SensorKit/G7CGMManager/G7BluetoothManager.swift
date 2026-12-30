@@ -151,6 +151,50 @@ func holdProcess(reason: String, upTo wait: TimeInterval, onEnd: @escaping (_ sy
     return { gate.signal() }
 }
 
+/// The block a serial queue is running. A long one reports itself when it ends, and `summary`
+/// names one still running, for a report taken while the queue is held.
+final class QueueActivity {
+    private let name: String
+    private let slowAfter: TimeInterval
+    private let current = Locked<(label: String, start: Date)?>(nil)
+    private let lockedOnSlow = Locked<((String) -> Void)?>(nil)
+
+    init(_ name: String, slowAfter: TimeInterval) {
+        self.name = name
+        self.slowAfter = slowAfter
+    }
+
+    func onSlow(_ report: @escaping (String) -> Void) {
+        lockedOnSlow.value = report
+    }
+
+    /// Call on the queue at the start of a block, and call what it returns when the block ends.
+    /// Only the outermost block is tracked.
+    func begin(_ label: String) -> () -> Void {
+        let start = Date()
+        var outermost = false
+        _ = current.mutate { value in
+            if value == nil {
+                value = (label, start)
+                outermost = true
+            }
+        }
+        guard outermost else { return {} }
+        return { [self] in
+            current.value = nil
+            let took = Date().timeIntervalSince(start)
+            if took >= slowAfter {
+                lockedOnSlow.value?(String(format: "%@ held by %@ for %.1f s, from %@", name, label, took, String(describing: start)))
+            }
+        }
+    }
+
+    var summary: String {
+        guard let running = current.value else { return "\(name): idle" }
+        return String(format: "%@: in %@ since %@ (%.1f s)", name, running.label, String(describing: running.start), -running.start.timeIntervalSinceNow)
+    }
+}
+
 /// Takes over acquisition where a platform cannot use the stock steps (watchOS: the app sleeps
 /// between readings and its scanning is rationed). Called on the manager's queue.
 protocol G7AcquisitionArm: AnyObject {
@@ -242,6 +286,7 @@ class G7BluetoothManager: NSObject {
         didSet {
             oldValue?.delegate = nil
             lockedPeripheralIdentifier.value = activePeripheralManager?.peripheral.identifier
+            lockedActivePeripheralActivity.value = activePeripheralManager?.queueActivity
             let identifier = activePeripheralManager?.peripheral.identifier
             if identifier != oldValue?.peripheral.identifier {
                 delegate?.bluetoothManager(self, didAdoptPeripheral: identifier)
@@ -249,9 +294,17 @@ class G7BluetoothManager: NSObject {
         }
     }
 
+    private let lockedActivePeripheralActivity = Locked<QueueActivity?>(nil)
+
+    var peripheralActivitySummary: String {
+        lockedActivePeripheralActivity.value?.summary ?? "G7 peripheral queue: no active peripheral"
+    }
+
     // MARK: - Synchronization
 
     let managerQueue = DispatchQueue(label: "com.loudnate.CGMBLEKit.bluetoothManagerQueue", qos: .unspecified)
+
+    let managerActivity = QueueActivity("G7 manager queue", slowAfter: 5)
 
     /// Whether a `.poweredOn` recheck is already pending. Confined to `managerQueue`.
     private var poweredOnRecheckScheduled = false
@@ -295,6 +348,8 @@ class G7BluetoothManager: NSObject {
         self.restoreIdentifier = restoreIdentifier
         super.init()
 
+        managerActivity.onSlow { [weak self] in self?.reconnectLog($0) }
+
         managerQueue.sync {
             #if os(watchOS)
             self.acquisitionArm = G7WatchAcquisition(manager: self)
@@ -320,12 +375,14 @@ class G7BluetoothManager: NSObject {
         dispatchPrecondition(condition: .notOnQueue(managerQueue))
 
         managerQueue.async {
+            let done = self.managerActivity.begin("scanForPeripheral"); defer { done() }
             self.managerQueue_scanForPeripheral()
         }
     }
 
     func forgetPeripheral() {
         managerQueue.async {
+            let done = self.managerActivity.begin("forgetPeripheral"); defer { done() }
             self.activePeripheralManager = nil
             self.acquisitionArm?.sensorForgotten()
         }
@@ -333,6 +390,7 @@ class G7BluetoothManager: NSObject {
 
     func stopScanning() {
         managerQueue.async {
+            let done = self.managerActivity.begin("stopScanning"); defer { done() }
             self.managerQueue_stopScanning()
         }
     }
@@ -347,7 +405,10 @@ class G7BluetoothManager: NSObject {
 
     func disconnect() {
         dispatchPrecondition(condition: .notOnQueue(managerQueue))
-        managerQueue.async { self.managerQueue_disconnect() }
+        managerQueue.async {
+            let done = self.managerActivity.begin("disconnect"); defer { done() }
+            self.managerQueue_disconnect()
+        }
     }
 
     private func managerQueue_disconnect() {
@@ -378,6 +439,7 @@ class G7BluetoothManager: NSObject {
         dispatchPrecondition(condition: .notOnQueue(managerQueue))
 
         managerQueue.sync {
+            let done = managerActivity.begin("adoptAsActive"); defer { done() }
             managerQueue_stopScanning()
 
             for (identifier, other) in managedPeripherals where other !== peripheralManager {
@@ -401,6 +463,7 @@ class G7BluetoothManager: NSObject {
         dispatchPrecondition(condition: .notOnQueue(managerQueue))
 
         managerQueue.sync {
+            let done = managerActivity.begin("disconnectAll"); defer { done() }
             managerQueue_stopScanning()
 
             for peripheralManager in managedPeripherals.values {
@@ -411,6 +474,7 @@ class G7BluetoothManager: NSObject {
 
     func centralManager(_ central: CBCentralManager, connectionEventDidOccur event: CBConnectionEvent, for peripheral: CBPeripheral) {
         managerQueue.async {
+            let done = self.managerActivity.begin("connectionEventDidOccur"); defer { done() }
             if self.activePeripheralIdentifier == nil {
                 // Our own link ending fires peerDisconnected; reconnecting on it kept an unidentified sensor busy.
                 guard event == .peerConnected, peripheral.state == .disconnected else { return }
@@ -510,6 +574,7 @@ class G7BluetoothManager: NSObject {
 
         managerQueue.asyncAfter(deadline: .now() + G7BluetoothManager.poweredOnRecheckInterval) { [weak self] in
             guard let self = self else { return }
+            let done = self.managerActivity.begin("poweredOnRecheck"); defer { done() }
             self.poweredOnRecheckScheduled = false
 
             guard self.delegate != nil else {
@@ -557,6 +622,7 @@ class G7BluetoothManager: NSObject {
         reconnectLog("Rescanning after a 2 s sleep")
         holdLink(reason: "G7 reconnect", upTo: 10)
         managerQueue.asyncAfter(deadline: .now() + 2) {
+            let done = self.managerActivity.begin("rescan"); defer { done() }
             self.managerQueue_scanForPeripheral()
             self.releaseLinkHold?()
             self.releaseLinkHold = nil
@@ -604,7 +670,14 @@ class G7BluetoothManager: NSObject {
         if let existing = peripheral.delegate as? G7PeripheralManager {
             return existing
         }
-        return G7PeripheralManager(peripheral: peripheral, configuration: .dexcomG7, centralManager: centralManager)
+        return makePeripheralManager(peripheral)
+    }
+
+    func makePeripheralManager(_ peripheral: CBPeripheral) -> G7PeripheralManager {
+        let manager = G7PeripheralManager(peripheral: peripheral, configuration: .dexcomG7, centralManager: centralManager)
+        manager.managerActivity = managerActivity
+        manager.queueActivity.onSlow { [weak self] in self?.reconnectLog($0) }
+        return manager
     }
 
     func handleDiscoveredPeripheral(_ peripheral: CBPeripheral, advertisementData: [String: Any] = [:], rssi: NSNumber = 127, peerConnected: Bool = false) {
@@ -678,6 +751,7 @@ class G7BluetoothManager: NSObject {
 extension G7BluetoothManager: CBCentralManagerDelegate {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         dispatchPrecondition(condition: .onQueue(managerQueue))
+        let done = managerActivity.begin("didUpdateState"); defer { done() }
 
         activePeripheralManager?.centralManagerDidUpdateState(central)
         log.default("%{public}@: %{public}@", #function, String(describing: central.state.rawValue))
@@ -708,6 +782,7 @@ extension G7BluetoothManager: CBCentralManagerDelegate {
     // A daemon-held connect relaunches the app for the link; this is where the relaunch hands it back.
     func centralManager(_ central: CBCentralManager, willRestoreState dict: [String : Any]) {
         dispatchPrecondition(condition: .onQueue(managerQueue))
+        let done = managerActivity.begin("willRestoreState"); defer { done() }
 
         guard delegate?.bluetoothManagerShouldAcceptRestoredPeripherals(self) ?? true else {
             log.default("Ignoring restored peripherals: delegate is not accepting them")
@@ -758,12 +833,14 @@ extension G7BluetoothManager: CBCentralManagerDelegate {
         log.default("%{public}@: %{public}@, data = %{public}@", #function, peripheral, String(describing: advertisementData))
 
         managerQueue.async {
+            let done = self.managerActivity.begin("didDiscover"); defer { done() }
             self.handleDiscoveredPeripheral(peripheral, advertisementData: advertisementData, rssi: RSSI)
         }
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         dispatchPrecondition(condition: .onQueue(managerQueue))
+        let done = managerActivity.begin("didConnect"); defer { done() }
         // Start discovery before anything else; a shared link can end within a couple of seconds.
         if acquisitionArm == nil, peripheral == activePeripheral, let peripheralManager = managedPeripherals[peripheral.identifier] {
             peripheralManager.startEarlySetup(subscribing: delegate?.bluetoothManagerEarlySubscriptions(self) ?? [])
@@ -792,6 +869,7 @@ extension G7BluetoothManager: CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         dispatchPrecondition(condition: .onQueue(managerQueue))
+        let done = managerActivity.begin("didDisconnect"); defer { done() }
         log.default("%{public}@: %{public}@", #function, peripheral)
         // Ignore errors indicating the peripheral disconnected remotely, as that's expected behavior
         if let error = error as NSError?, CBError(_nsError: error).code != .peripheralDisconnected {
@@ -822,6 +900,7 @@ extension G7BluetoothManager: CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         dispatchPrecondition(condition: .onQueue(managerQueue))
+        let done = managerActivity.begin("didFailToConnect"); defer { done() }
 
         log.error("%{public}@: %{public}@", #function, String(describing: error))
         if let error = error, let peripheralManager = activePeripheralManager {
